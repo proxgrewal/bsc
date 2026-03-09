@@ -1,5 +1,5 @@
 import { Suspense } from "react";
-import { getProducts, getCategories } from "@/lib/actions/products";
+import { getProducts } from "@/lib/actions/products";
 import PageHeader from "@/components/layout/PageHeader";
 import ProductList from "@/components/products/ProductList";
 import SearchBar from "@/components/products/SearchBar";
@@ -11,10 +11,15 @@ interface Props {
 
 export default async function ProductsPage({ searchParams }: Props) {
   const params = await searchParams;
-  const [products, categories] = await Promise.all([
-    getProducts(params.q, params.category),
-    getCategories(),
-  ]);
+  const products = await getProducts(params.q, params.category);
+  // Extract categories from fetched products to avoid a second full scan
+  const categories = [
+    ...new Set(
+      products
+        .map((p) => p.category)
+        .filter((c) => c && c.trim() !== "")
+    ),
+  ].sort();
 
   return (
     <div>

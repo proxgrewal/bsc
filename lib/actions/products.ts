@@ -25,9 +25,10 @@ async function fetchBarcodesForProduct(
   const snap = await db
     .collection("barcodes")
     .where("productId", "==", productId)
-    .orderBy("createdAt", "asc")
     .get();
-  return snap.docs.map(toBarcodeData);
+  return snap.docs
+    .map(toBarcodeData)
+    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
 }
 
 function toProduct(
