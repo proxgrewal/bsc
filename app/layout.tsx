@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { Analytics } from "@vercel/analytics/next";
 import MobileNav from "@/components/layout/MobileNav";
 import { ToastProvider } from "@/components/ui/Toast";
 import "./globals.css";
@@ -27,6 +28,7 @@ export default function RootLayout({
           <div className="min-h-screen pb-20">{children}</div>
           <MobileNav />
         </ToastProvider>
+        <Analytics />
       </body>
     </html>
   );
