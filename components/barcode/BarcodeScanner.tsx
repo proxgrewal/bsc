@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
 import { Html5Qrcode } from "html5-qrcode";
 import Modal from "@/components/ui/Modal";
 
@@ -17,13 +17,35 @@ export default function BarcodeScanner({
 }: BarcodeScannerProps) {
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const [error, setError] = useState("");
-  const containerRef = useRef<string>("barcode-scanner-" + Date.now());
+  const containerIdRef = useRef<string>(
+    "barcode-scanner-" + Math.random().toString(36).slice(2)
+  );
+  // Use refs for callbacks to avoid re-triggering the effect
+  const onScanRef = useRef(onScan);
+  const onCloseRef = useRef(onClose);
+  onScanRef.current = onScan;
+  onCloseRef.current = onClose;
+
+  const isRunningRef = useRef(false);
+
+  const stopScanner = useCallback(async () => {
+    if (scannerRef.current && isRunningRef.current) {
+      try {
+        await scannerRef.current.stop();
+      } catch {
+        // Scanner may already be stopped
+      }
+      isRunningRef.current = false;
+    }
+    scannerRef.current = null;
+  }, []);
 
   useEffect(() => {
     if (!open) return;
 
     let mounted = true;
-    const scannerId = containerRef.current;
+    const scannerId = containerIdRef.current;
+    setError("");
 
     const startScanner = async () => {
       try {
@@ -39,13 +61,17 @@ export default function BarcodeScanner({
           },
           (decodedText) => {
             if (mounted) {
-              onScan(decodedText);
+              onScanRef.current(decodedText);
               scanner.stop().catch(() => {});
-              onClose();
+              isRunningRef.current = false;
+              onCloseRef.current();
             }
           },
           () => {}
         );
+        if (mounted) {
+          isRunningRef.current = true;
+        }
       } catch (err) {
         if (mounted) {
           setError(
@@ -57,24 +83,21 @@ export default function BarcodeScanner({
       }
     };
 
-    // Small delay to ensure the DOM element is rendered
-    const timer = setTimeout(startScanner, 100);
+    // Delay to ensure the DOM element is rendered inside the modal
+    const timer = setTimeout(startScanner, 200);
 
     return () => {
       mounted = false;
       clearTimeout(timer);
-      if (scannerRef.current) {
-        scannerRef.current.stop().catch(() => {});
-        scannerRef.current = null;
-      }
+      stopScanner();
     };
-  }, [open, onScan, onClose]);
+  }, [open, stopScanner]);
 
   return (
     <Modal open={open} onClose={onClose} title="Scan Barcode">
       <div className="space-y-4">
         <div
-          id={containerRef.current}
+          id={containerIdRef.current}
           className="w-full rounded-lg overflow-hidden bg-black min-h-[250px]"
         />
         {error && (
