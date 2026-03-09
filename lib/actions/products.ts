@@ -1,103 +1,241 @@
 "use server";
 
-import { db } from "@/lib/firebase";
-import { FieldValue } from "firebase-admin/firestore";
+import { supabase } from "@/lib/supabase";
 import { revalidatePath } from "next/cache";
 import type { Product, ProductBarcode } from "@/lib/types";
 
-function toBarcodeData(
-  doc: FirebaseFirestore.QueryDocumentSnapshot
-): ProductBarcode {
-  const d = doc.data();
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+interface DbProduct {
+  id: string;
+  name: string;
+  sku: string;
+  category: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface DbBarcode {
+  id: string;
+  product_id: string;
+  barcode: string;
+  quantity: number;
+  label: string;
+  created_at: string;
+}
+
+function toProduct(row: DbProduct, barcodes: DbBarcode[]): Product {
   return {
-    id: doc.id,
-    productId: d.productId,
-    barcode: doc.id,
-    quantity: d.quantity,
-    label: d.label ?? "",
-    createdAt: d.createdAt?.toDate?.() ?? new Date(),
+    id: row.id,
+    name: row.name,
+    sku: row.sku,
+    category: row.category ?? "",
+    description: row.description ?? "",
+    createdAt: new Date(row.created_at),
+    updatedAt: new Date(row.updated_at),
+    barcodes: barcodes.map(toBarcode),
   };
 }
 
-async function fetchBarcodesForProduct(
-  productId: string
-): Promise<ProductBarcode[]> {
-  const snap = await db
-    .collection("barcodes")
-    .where("productId", "==", productId)
-    .get();
-  return snap.docs
-    .map(toBarcodeData)
-    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
-}
-
-function toProduct(
-  doc: FirebaseFirestore.DocumentSnapshot,
-  barcodes: ProductBarcode[]
-): Product {
-  const d = doc.data()!;
+function toBarcode(row: DbBarcode): ProductBarcode {
   return {
-    id: doc.id,
-    name: d.name,
-    sku: d.sku,
-    category: d.category ?? "",
-    description: d.description ?? "",
-    createdAt: d.createdAt?.toDate?.() ?? new Date(),
-    updatedAt: d.updatedAt?.toDate?.() ?? new Date(),
-    barcodes,
+    id: row.id,
+    productId: row.product_id,
+    barcode: row.barcode,
+    quantity: row.quantity,
+    label: row.label ?? "",
+    createdAt: new Date(row.created_at),
   };
 }
+
+function isUniqueViolation(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code: string }).code === "23505"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Read
+// ---------------------------------------------------------------------------
 
 export async function getProducts(search?: string, category?: string) {
-  // Fetch all products and all barcodes in 2 queries (avoids N+1)
-  let query: FirebaseFirestore.Query = db.collection("products");
-  if (category && !search) {
-    query = query.where("category", "==", category);
-  }
-  query = query.orderBy("updatedAt", "desc");
+  // Use embedded select to join barcodes server-side (avoids large .in() queries)
+  let query = supabase
+    .from("products")
+    .select("*, barcodes(*)")
+    .order("updated_at", { ascending: false });
 
-  const [productsSnap, barcodesSnap] = await Promise.all([
-    query.get(),
-    db.collection("barcodes").get(),
-  ]);
-
-  // Index barcodes by productId
-  const barcodesByProduct = new Map<string, ProductBarcode[]>();
-  for (const doc of barcodesSnap.docs) {
-    const d = doc.data();
-    const pid = d.productId as string;
-    if (!barcodesByProduct.has(pid)) barcodesByProduct.set(pid, []);
-    barcodesByProduct.get(pid)!.push(toBarcodeData(doc));
+  if (category) {
+    query = query.eq("category", category);
   }
 
-  let products = productsSnap.docs.map((doc) =>
-    toProduct(doc, barcodesByProduct.get(doc.id) ?? [])
-  );
-
-  // In-memory search filtering
   if (search) {
-    const q = search.toLowerCase();
-    products = products.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.sku.toLowerCase().includes(q) ||
-        p.barcodes.some((b) => b.barcode.toLowerCase().includes(q))
+    query = query.or(
+      `name.ilike.%${search}%,sku.ilike.%${search}%`
     );
   }
 
-  if (category && search) {
-    products = products.filter((p) => p.category === category);
+  const { data: products, error } = await query;
+  if (error) throw new Error(error.message);
+  if (!products || products.length === 0) {
+    // If searching, also check barcode matches
+    if (search) {
+      return getProductsByBarcode(search, category);
+    }
+    return [];
   }
 
-  return products;
+  let result = products.map(
+    (p: DbProduct & { barcodes: DbBarcode[] }) =>
+      toProduct(p, (p.barcodes ?? []).sort(
+        (a: DbBarcode, b: DbBarcode) =>
+          new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+      ))
+  );
+
+  // If searching, also include products matched by barcode
+  if (search) {
+    const existingIds = new Set(result.map((p: Product) => p.id));
+    const barcodeMatches = await getProductsByBarcode(search, category);
+    for (const p of barcodeMatches) {
+      if (!existingIds.has(p.id)) result.push(p);
+    }
+    result.sort(
+      (a: Product, b: Product) =>
+        b.updatedAt.getTime() - a.updatedAt.getTime()
+    );
+  }
+
+  if (search && category) {
+    result = result.filter((p: Product) => p.category === category);
+  }
+
+  return result;
+}
+
+/** Helper: find products by barcode match */
+async function getProductsByBarcode(
+  search: string,
+  category?: string
+): Promise<Product[]> {
+  const { data: bcMatches } = await supabase
+    .from("barcodes")
+    .select("product_id")
+    .ilike("barcode", `%${search}%`);
+
+  if (!bcMatches || bcMatches.length === 0) return [];
+
+  const productIds = [
+    ...new Set(bcMatches.map((b: { product_id: string }) => b.product_id)),
+  ];
+
+  const { data: products } = await supabase
+    .from("products")
+    .select("*, barcodes(*)")
+    .in("id", productIds);
+
+  if (!products) return [];
+
+  let result = products.map(
+    (p: DbProduct & { barcodes: DbBarcode[] }) =>
+      toProduct(p, (p.barcodes ?? []).sort(
+        (a: DbBarcode, b: DbBarcode) =>
+          new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+      ))
+  );
+
+  if (category) {
+    result = result.filter((p: Product) => p.category === category);
+  }
+
+  return result;
 }
 
 export async function getProduct(id: string) {
-  const doc = await db.collection("products").doc(id).get();
-  if (!doc.exists) return null;
-  const barcodes = await fetchBarcodesForProduct(id);
-  return toProduct(doc, barcodes);
+  const { data: product, error } = await supabase
+    .from("products")
+    .select("*, barcodes(*)")
+    .eq("id", id)
+    .single();
+  if (error || !product) return null;
+
+  const p = product as DbProduct & { barcodes: DbBarcode[] };
+  return toProduct(
+    p,
+    (p.barcodes ?? []).sort(
+      (a, b) =>
+        new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+    )
+  );
 }
+
+export async function getCategories() {
+  const { data, error } = await supabase
+    .from("products")
+    .select("category")
+    .neq("category", "")
+    .order("category");
+  if (error) throw new Error(error.message);
+
+  return [...new Set((data ?? []).map((r: { category: string }) => r.category))];
+}
+
+export async function searchProducts(query: string) {
+  if (!query.trim()) return [];
+  const q = `%${query}%`;
+
+  // Search by name or SKU (with embedded barcodes)
+  const { data: products } = await supabase
+    .from("products")
+    .select("*, barcodes(*)")
+    .or(`name.ilike.${q},sku.ilike.${q}`)
+    .limit(10);
+
+  // Search by barcode
+  const { data: bcMatches } = await supabase
+    .from("barcodes")
+    .select("product_id")
+    .ilike("barcode", q)
+    .limit(10);
+
+  const matchedIds = new Set<string>();
+  for (const p of products ?? []) matchedIds.add((p as DbProduct).id);
+  const extraIds = (bcMatches ?? [])
+    .map((b: { product_id: string }) => b.product_id)
+    .filter((id: string) => !matchedIds.has(id));
+
+  type DbProductWithBarcodes = DbProduct & { barcodes: DbBarcode[] };
+  let allProducts = [...(products ?? [])] as DbProductWithBarcodes[];
+
+  if (extraIds.length > 0) {
+    const { data: extraProducts } = await supabase
+      .from("products")
+      .select("*, barcodes(*)")
+      .in("id", extraIds);
+    if (extraProducts)
+      allProducts.push(...(extraProducts as DbProductWithBarcodes[]));
+  }
+
+  return allProducts.slice(0, 10).map((p) =>
+    toProduct(
+      p,
+      (p.barcodes ?? []).sort(
+        (a: DbBarcode, b: DbBarcode) =>
+          new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+      )
+    )
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Create
+// ---------------------------------------------------------------------------
 
 export async function createProduct(data: {
   name: string;
@@ -106,52 +244,52 @@ export async function createProduct(data: {
   description: string;
   barcodes: { barcode: string; quantity: number; label: string }[];
 }) {
-  // Check SKU uniqueness
-  const existing = await db
-    .collection("products")
-    .where("sku", "==", data.sku)
-    .limit(1)
-    .get();
-  if (!existing.empty) {
-    throw new Error("Unique constraint failed on sku");
-  }
+  // Insert product
+  const { data: product, error } = await supabase
+    .from("products")
+    .insert({
+      name: data.name,
+      sku: data.sku,
+      category: data.category,
+      description: data.description,
+    })
+    .select("id")
+    .single();
 
-  const now = FieldValue.serverTimestamp();
-  const productRef = db.collection("products").doc();
-  const batch = db.batch();
-
-  batch.set(productRef, {
-    name: data.name,
-    sku: data.sku,
-    category: data.category,
-    description: data.description,
-    createdAt: now,
-    updatedAt: now,
-  });
-
-  for (const bc of data.barcodes) {
-    const bcRef = db.collection("barcodes").doc(bc.barcode);
-    batch.create(bcRef, {
-      productId: productRef.id,
-      quantity: bc.quantity,
-      label: bc.label,
-      createdAt: now,
-    });
-  }
-
-  try {
-    await batch.commit();
-  } catch (err: unknown) {
-    const code = (err as { code?: number }).code;
-    if (code === 6) {
-      throw new Error("Unique constraint failed on barcode");
+  if (error) {
+    if (isUniqueViolation(error)) {
+      throw new Error("Unique constraint failed on sku");
     }
-    throw err;
+    throw new Error(error.message);
+  }
+
+  // Insert barcodes
+  if (data.barcodes.length > 0) {
+    const { error: bcError } = await supabase.from("barcodes").insert(
+      data.barcodes.map((bc) => ({
+        product_id: product.id,
+        barcode: bc.barcode,
+        quantity: bc.quantity,
+        label: bc.label,
+      }))
+    );
+    if (bcError) {
+      if (isUniqueViolation(bcError)) {
+        // Rollback: delete the product we just created
+        await supabase.from("products").delete().eq("id", product.id);
+        throw new Error("Unique constraint failed on barcode");
+      }
+      throw new Error(bcError.message);
+    }
   }
 
   revalidatePath("/products");
-  return { id: productRef.id };
+  return { id: product.id };
 }
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
 
 export async function updateProduct(
   id: string,
@@ -162,160 +300,108 @@ export async function updateProduct(
     description: string;
   }
 ) {
-  // Check SKU uniqueness (exclude current product)
-  const existing = await db
-    .collection("products")
-    .where("sku", "==", data.sku)
-    .limit(1)
-    .get();
-  if (!existing.empty && existing.docs[0].id !== id) {
-    throw new Error("Unique constraint failed on sku");
-  }
+  const { error } = await supabase
+    .from("products")
+    .update({
+      name: data.name,
+      sku: data.sku,
+      category: data.category,
+      description: data.description,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", id);
 
-  await db.collection("products").doc(id).update({
-    name: data.name,
-    sku: data.sku,
-    category: data.category,
-    description: data.description,
-    updatedAt: FieldValue.serverTimestamp(),
-  });
+  if (error) {
+    if (isUniqueViolation(error)) {
+      throw new Error("Unique constraint failed on sku");
+    }
+    throw new Error(error.message);
+  }
 
   revalidatePath("/products");
   revalidatePath(`/products/${id}`);
 }
 
-export async function deleteProduct(id: string) {
-  // Manual cascade: delete all barcodes for this product
-  const barcodes = await db
-    .collection("barcodes")
-    .where("productId", "==", id)
-    .get();
+// ---------------------------------------------------------------------------
+// Delete
+// ---------------------------------------------------------------------------
 
-  const batch = db.batch();
-  for (const doc of barcodes.docs) {
-    batch.delete(doc.ref);
-  }
-  batch.delete(db.collection("products").doc(id));
-  await batch.commit();
+export async function deleteProduct(id: string) {
+  // CASCADE handles barcode deletion automatically
+  const { error } = await supabase.from("products").delete().eq("id", id);
+  if (error) throw new Error(error.message);
 
   revalidatePath("/products");
 }
+
+// ---------------------------------------------------------------------------
+// Barcodes
+// ---------------------------------------------------------------------------
 
 export async function addBarcode(
   productId: string,
   data: { barcode: string; quantity: number; label: string }
 ) {
-  const bcRef = db.collection("barcodes").doc(data.barcode);
-
-  try {
-    await bcRef.create({
-      productId,
+  const { data: row, error } = await supabase
+    .from("barcodes")
+    .insert({
+      product_id: productId,
+      barcode: data.barcode,
       quantity: data.quantity,
       label: data.label,
-      createdAt: FieldValue.serverTimestamp(),
-    });
-  } catch (err: unknown) {
-    const code = (err as { code?: number }).code;
-    if (code === 6) {
+    })
+    .select("id, barcode")
+    .single();
+
+  if (error) {
+    if (isUniqueViolation(error)) {
       throw new Error("Unique constraint failed on barcode");
     }
-    throw err;
+    throw new Error(error.message);
   }
 
   revalidatePath("/products");
   revalidatePath(`/products/${productId}`);
-  return { id: data.barcode, barcode: data.barcode };
+  return { id: row.id, barcode: row.barcode };
 }
 
 export async function updateBarcode(
   barcodeId: string,
   data: { barcode: string; quantity: number; label: string }
 ) {
-  if (barcodeId === data.barcode) {
-    // Barcode value unchanged — update in place
-    await db.collection("barcodes").doc(barcodeId).update({
+  const { error } = await supabase
+    .from("barcodes")
+    .update({
+      barcode: data.barcode,
       quantity: data.quantity,
       label: data.label,
-    });
-  } else {
-    // Barcode value changed — delete old, create new
-    const oldDoc = await db.collection("barcodes").doc(barcodeId).get();
-    if (!oldDoc.exists) throw new Error("Barcode not found");
+    })
+    .eq("id", barcodeId);
 
-    const batch = db.batch();
-    batch.delete(oldDoc.ref);
-    batch.create(db.collection("barcodes").doc(data.barcode), {
-      productId: oldDoc.data()!.productId,
-      quantity: data.quantity,
-      label: data.label,
-      createdAt: oldDoc.data()!.createdAt,
-    });
-
-    try {
-      await batch.commit();
-    } catch (err: unknown) {
-      const code = (err as { code?: number }).code;
-      if (code === 6) {
-        throw new Error("Unique constraint failed on barcode");
-      }
-      throw err;
+  if (error) {
+    if (isUniqueViolation(error)) {
+      throw new Error("Unique constraint failed on barcode");
     }
+    throw new Error(error.message);
   }
 
   revalidatePath("/products");
 }
 
 export async function removeBarcode(barcodeId: string) {
-  const doc = await db.collection("barcodes").doc(barcodeId).get();
-  const productId = doc.data()?.productId;
-  await db.collection("barcodes").doc(barcodeId).delete();
+  // Get productId before deleting for revalidation
+  const { data: bc } = await supabase
+    .from("barcodes")
+    .select("product_id")
+    .eq("id", barcodeId)
+    .single();
+
+  const { error } = await supabase
+    .from("barcodes")
+    .delete()
+    .eq("id", barcodeId);
+  if (error) throw new Error(error.message);
 
   revalidatePath("/products");
-  if (productId) revalidatePath(`/products/${productId}`);
-}
-
-export async function getCategories() {
-  const snap = await db.collection("products").orderBy("category").get();
-  const categories = [
-    ...new Set(
-      snap.docs
-        .map((d) => d.data().category as string)
-        .filter((c) => c && c.trim() !== "")
-    ),
-  ];
-  return categories;
-}
-
-export async function searchProducts(query: string) {
-  if (!query.trim()) return [];
-  const q = query.toLowerCase();
-
-  const [productsSnap, barcodesSnap] = await Promise.all([
-    db.collection("products").get(),
-    db.collection("barcodes").get(),
-  ]);
-
-  // Index barcodes by productId
-  const barcodesByProduct = new Map<string, ProductBarcode[]>();
-  for (const doc of barcodesSnap.docs) {
-    const d = doc.data();
-    const pid = d.productId as string;
-    if (!barcodesByProduct.has(pid)) barcodesByProduct.set(pid, []);
-    barcodesByProduct.get(pid)!.push(toBarcodeData(doc));
-  }
-
-  const results: Product[] = [];
-  for (const doc of productsSnap.docs) {
-    const barcodes = barcodesByProduct.get(doc.id) ?? [];
-    const product = toProduct(doc, barcodes);
-    if (
-      product.name.toLowerCase().includes(q) ||
-      product.sku.toLowerCase().includes(q) ||
-      product.barcodes.some((b) => b.barcode.toLowerCase().includes(q))
-    ) {
-      results.push(product);
-      if (results.length >= 10) break;
-    }
-  }
-  return results;
+  if (bc) revalidatePath(`/products/${bc.product_id}`);
 }

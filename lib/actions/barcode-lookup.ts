@@ -1,40 +1,52 @@
 "use server";
 
-import { db } from "@/lib/firebase";
+import { supabase } from "@/lib/supabase";
 import type { ProductBarcode } from "@/lib/types";
 
 export async function lookupByBarcode(barcode: string) {
   if (!barcode.trim()) return null;
 
-  const barcodeDoc = await db.collection("barcodes").doc(barcode).get();
-  if (!barcodeDoc.exists) return null;
+  // Find the barcode record
+  const { data: bcRow, error: bcError } = await supabase
+    .from("barcodes")
+    .select("*")
+    .eq("barcode", barcode)
+    .single();
 
-  const productId = barcodeDoc.data()!.productId as string;
-  const productDoc = await db.collection("products").doc(productId).get();
-  if (!productDoc.exists) return null;
+  if (bcError || !bcRow) return null;
 
-  const allBarcodes = await db
-    .collection("barcodes")
-    .where("productId", "==", productId)
-    .get();
+  // Fetch the product
+  const { data: product, error: pError } = await supabase
+    .from("products")
+    .select("*")
+    .eq("id", bcRow.product_id)
+    .single();
 
-  const d = productDoc.data()!;
+  if (pError || !product) return null;
+
+  // Fetch all barcodes for this product
+  const { data: allBarcodes } = await supabase
+    .from("barcodes")
+    .select("*")
+    .eq("product_id", product.id)
+    .order("created_at", { ascending: true });
+
   return {
-    id: productDoc.id,
-    name: d.name as string,
-    sku: d.sku as string,
-    category: (d.category ?? "") as string,
-    description: (d.description ?? "") as string,
-    createdAt: d.createdAt?.toDate?.() ?? new Date(),
-    updatedAt: d.updatedAt?.toDate?.() ?? new Date(),
-    barcodes: allBarcodes.docs.map(
+    id: product.id,
+    name: product.name as string,
+    sku: product.sku as string,
+    category: (product.category ?? "") as string,
+    description: (product.description ?? "") as string,
+    createdAt: new Date(product.created_at),
+    updatedAt: new Date(product.updated_at),
+    barcodes: (allBarcodes ?? []).map(
       (b): ProductBarcode => ({
         id: b.id,
-        productId: b.data().productId,
-        barcode: b.id,
-        quantity: b.data().quantity,
-        label: b.data().label ?? "",
-        createdAt: b.data().createdAt?.toDate?.() ?? new Date(),
+        productId: b.product_id,
+        barcode: b.barcode,
+        quantity: b.quantity,
+        label: b.label ?? "",
+        createdAt: new Date(b.created_at),
       })
     ),
   };

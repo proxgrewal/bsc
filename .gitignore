@@ -39,7 +39,5 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
-# firebase
+# secrets
 service-account-key.json
-.firebase/
-firebase-debug.log
