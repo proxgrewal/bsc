@@ -28,7 +28,7 @@ export default function Modal({ open, onClose, title, children }: ModalProps) {
   return (
     <div
       ref={overlayRef}
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center"
+      className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center"
       onClick={(e) => {
         if (e.target === overlayRef.current) onClose();
       }}
@@ -57,7 +57,7 @@ export default function Modal({ open, onClose, title, children }: ModalProps) {
             </svg>
           </button>
         </div>
-        <div className="p-4">{children}</div>
+        <div className="p-4 pb-[calc(1rem+4rem+env(safe-area-inset-bottom,0px))] sm:pb-4">{children}</div>
       </div>
     </div>
   );

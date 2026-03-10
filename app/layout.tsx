@@ -13,6 +13,7 @@ export const viewport: Viewport = {
   initialScale: 1,
   maximumScale: 1,
   userScalable: false,
+  viewportFit: "cover",
 };
 
 export default function RootLayout({
@@ -24,7 +25,7 @@ export default function RootLayout({
     <html lang="en">
       <body className="bg-gray-50 text-gray-900 antialiased">
         <ToastProvider>
-          <div className="min-h-screen pb-20">{children}</div>
+          <div className="min-h-screen pb-[calc(5rem+env(safe-area-inset-bottom,0px))]">{children}</div>
           <MobileNav />
         </ToastProvider>
       </body>
