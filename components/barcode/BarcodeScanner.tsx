@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, useCallback } from "react";
-import { Html5Qrcode } from "html5-qrcode";
+import Quagga from "@ericblade/quagga2";
 import Modal from "@/components/ui/Modal";
 
 interface BarcodeScannerProps {
@@ -15,80 +15,92 @@ export default function BarcodeScanner({
   onClose,
   onScan,
 }: BarcodeScannerProps) {
-  const scannerRef = useRef<Html5Qrcode | null>(null);
   const [error, setError] = useState("");
-  const containerIdRef = useRef<string>(
-    "barcode-scanner-" + Math.random().toString(36).slice(2)
-  );
-  // Use refs for callbacks to avoid re-triggering the effect
+  const videoRef = useRef<HTMLDivElement>(null);
+  const isRunningRef = useRef(false);
   const onScanRef = useRef(onScan);
   const onCloseRef = useRef(onClose);
   onScanRef.current = onScan;
   onCloseRef.current = onClose;
 
-  const isRunningRef = useRef(false);
-
-  const stopScanner = useCallback(async () => {
-    if (scannerRef.current && isRunningRef.current) {
+  const stopScanner = useCallback(() => {
+    if (isRunningRef.current) {
       try {
-        await scannerRef.current.stop();
+        Quagga.stop();
       } catch {
         // Scanner may already be stopped
       }
       isRunningRef.current = false;
     }
-    scannerRef.current = null;
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !videoRef.current) return;
 
     let mounted = true;
-    const scannerId = containerIdRef.current;
     setError("");
 
-    const startScanner = async () => {
-      try {
-        const scanner = new Html5Qrcode(scannerId);
-        scannerRef.current = scanner;
-
-        await scanner.start(
-          { facingMode: "environment" },
-          {
-            fps: 10,
-            qrbox: { width: 250, height: 150 },
-            aspectRatio: 1.0,
+    const startScanner = () => {
+      Quagga.init(
+        {
+          inputStream: {
+            type: "LiveStream",
+            target: videoRef.current!,
+            constraints: {
+              facingMode: "environment",
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
           },
-          (decodedText) => {
+          decoder: {
+            readers: [
+              "ean_reader",
+              "ean_8_reader",
+              "upc_reader",
+              "upc_e_reader",
+              "code_128_reader",
+              "code_39_reader",
+              "code_93_reader",
+              "i2of5_reader",
+            ],
+            multiple: false,
+          },
+          locate: true,
+          frequency: 20,
+        },
+        (err) => {
+          if (err) {
             if (mounted) {
-              onScanRef.current(decodedText);
-              scanner.stop().catch(() => {});
-              isRunningRef.current = false;
-              onCloseRef.current();
+              setError(
+                err instanceof Error
+                  ? err.message
+                  : "Could not access camera. Please check permissions."
+              );
             }
-          },
-          () => {}
-        );
-        if (mounted) {
-          isRunningRef.current = true;
+            return;
+          }
+          if (mounted) {
+            Quagga.start();
+            isRunningRef.current = true;
+          }
         }
-      } catch (err) {
-        if (mounted) {
-          setError(
-            err instanceof Error
-              ? err.message
-              : "Could not access camera. Please check permissions."
-          );
-        }
-      }
+      );
+
+      Quagga.onDetected((result) => {
+        if (!mounted || !result.codeResult?.code) return;
+        mounted = false;
+        stopScanner();
+        onScanRef.current(result.codeResult.code);
+        onCloseRef.current();
+      });
     };
 
-    // Delay to ensure the DOM element is rendered inside the modal
-    const timer = setTimeout(startScanner, 200);
+    const timer = setTimeout(startScanner, 100);
 
     return () => {
       mounted = false;
       clearTimeout(timer);
+      Quagga.offDetected();
       stopScanner();
     };
   }, [open, stopScanner]);
@@ -97,8 +109,8 @@ export default function BarcodeScanner({
     <Modal open={open} onClose={onClose} title="Scan Barcode">
       <div className="space-y-4">
         <div
-          id={containerIdRef.current}
-          className="w-full rounded-lg overflow-hidden bg-black min-h-[250px]"
+          ref={videoRef}
+          className="w-full rounded-lg overflow-hidden bg-black min-h-[250px] [&>video]:w-full [&>video]:h-auto [&>canvas]:hidden"
         />
         {error && (
           <div className="p-3 bg-red-50 border border-red-200 rounded-lg">
